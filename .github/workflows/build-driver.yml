@@ -2,13 +2,7 @@ name: build-driver
 
 # Builds paradise.ko for the non-GKI 4.14.186-esp arm64 kernel (mt6833),
 # the self-extracting loader, the stealth verifier and the client checker.
-#
-# First run  : full `make modules` -> real Module.symvers + real symbol CRCs
-#              (slow, cached afterwards)
-# Later runs : modules_prepare fast path against the cached Module.symvers
-#
-# Every device specific value is an input with the right default, so nothing
-# has to be edited before the first dispatch.
+# Toolchain and build logic matched exactly with build_2.sh (AOSP Clang r383902 + GCC 4.9).
 
 on:
   workflow_dispatch:
@@ -33,10 +27,6 @@ on:
         description: 'Expected kernel release (first field of /proc/version)'
         required: true
         default: '4.14.186-esp'
-      compiler:
-        description: 'clang or gcc'
-        required: true
-        default: 'clang'
       symvers_url:
         description: 'Module.symvers URL for the fast path (optional)'
         required: false
@@ -66,10 +56,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      # scripts/setlocalversion reads LOCALVERSION from the environment, a
-      # plain `make LOCALVERSION=...` argument would be ignored on 4.14.
+      ARCH: arm64
       LOCALVERSION: ${{ inputs.localversion }}
-      KCFLAGS: -Wno-error
+      KCFLAGS: '-Wno-error'
 
     steps:
       # ------------------------------------------------------------------
@@ -77,18 +66,14 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache \
             curl flex git libelf-dev libssl-dev \
             libncurses-dev lld make \
             python3 rsync unzip zip \
             device-tree-compiler \
-            gcc g++ liblz4-tool \
-            kmod file
+            gcc g++ liblz4-tool kmod file zstd xz-utils
 
-      # ------------------------------------------------------------------
-      # Repositories with the SHA-256 object format break actions/checkout@v4,
-      # so both trees are cloned by hand.
       # ------------------------------------------------------------------
       - name: Clone this repository
         run: |
@@ -107,31 +92,33 @@ jobs:
             "${{ inputs.kernel_repo }}" "$GITHUB_WORKSPACE/kernel"
 
       # ------------------------------------------------------------------
-      # Toolchain logic from build_2.sh (AOSP Clang r383902 + Android GCC 4.9)
+      # Exact toolchain setup from build_2.sh (AOSP Clang r383902 + GCC 4.9)
       # ------------------------------------------------------------------
-      - name: Setup Toolchains (AOSP Clang r383902 & GCC 4.9)
+      - name: Setup Toolchains (AOSP Clang r383902 + GCC 4.9)
         run: |
           set -euo pipefail
           CLANG_REPO="https://github.com/msft-mirror-aosp/platform.prebuilts.clang.host.linux-x86.git"
           CLANG_REF="4114ce222c83ba93e9c12c91c6ced2541b28f88c"
           CLANG_SRC="$GITHUB_WORKSPACE/toolchain-src/clang"
 
+          if [ ! -e "$CLANG_SRC/clang-r383902/bin/ld.lld" ]; then
+            rm -rf "$CLANG_SRC"
+            mkdir -p "$CLANG_SRC"
+            git -C "$CLANG_SRC" init -q
+            git -C "$CLANG_SRC" remote add origin "$CLANG_REPO"
+            git -C "$CLANG_SRC" sparse-checkout init --cone
+            git -C "$CLANG_SRC" sparse-checkout set clang-r383902
+            git -C "$CLANG_SRC" fetch --depth=1 --filter=blob:none origin "$CLANG_REF"
+            git -C "$CLANG_SRC" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          fi
+
           GCC_REPO="https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git"
           GCC_SRC="$GITHUB_WORKSPACE/toolchain-src/gcc"
 
-          # Checkout AOSP Clang r383902
-          rm -rf "$CLANG_SRC"
-          mkdir -p "$CLANG_SRC"
-          git -C "$CLANG_SRC" init -q
-          git -C "$CLANG_SRC" remote add origin "$CLANG_REPO"
-          git -C "$CLANG_SRC" sparse-checkout init --cone
-          git -C "$CLANG_SRC" sparse-checkout set clang-r383902
-          git -C "$CLANG_SRC" fetch --depth=1 --filter=blob:none origin "$CLANG_REF"
-          git -C "$CLANG_SRC" -c advice.detachedHead=false checkout --detach FETCH_HEAD
-
-          # Checkout Android GCC 4.9
-          rm -rf "$GCC_SRC"
-          git clone --depth 1 --branch lineage-19.1 "$GCC_REPO" "$GCC_SRC"
+          if [ ! -e "$GCC_SRC/bin/aarch64-linux-androidkernel-gcc" ]; then
+            rm -rf "$GCC_SRC"
+            git clone --depth 1 --branch lineage-19.1 "$GCC_REPO" "$GCC_SRC"
+          fi
 
           CLANG_DIR="$CLANG_SRC/clang-r383902"
           GCC_BIN="$GCC_SRC/bin"
@@ -141,17 +128,13 @@ jobs:
           test -x "$CLANG_DIR/bin/ld.lld"
           test -x "$GCC_BIN/aarch64-linux-androidkernel-gcc"
 
-          # Export paths and variables for subsequent steps
           echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
           echo "$GCC_BIN" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$CLANG_DIR/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "CROSS_COMPILE=$GCC_BIN/aarch64-linux-androidkernel-" >> "$GITHUB_ENV"
 
-          echo "=== CLANG ==="
           "$CLANG_DIR/bin/clang" --version | head -n 1
-          echo "=== LLD ==="
           "$CLANG_DIR/bin/ld.lld" --version | head -n 1
-          echo "=== GCC ==="
           "$GCC_BIN/aarch64-linux-androidkernel-gcc" --version | head -n 1
 
       # ------------------------------------------------------------------
@@ -189,7 +172,10 @@ jobs:
                  out/.config
           printf '# CONFIG_LOCALVERSION is not set\n# CONFIG_LOCALVERSION_AUTO is not set\n' >> out/.config
 
-          make O=out ARCH=arm64 olddefconfig
+          make O=out ARCH=arm64 CC=clang LD=ld.lld NM=llvm-nm OBJCOPY=llvm-objcopy \
+               AR=llvm-ar OBJDUMP=llvm-objdump STRIP=llvm-strip \
+               CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$CROSS_COMPILE" \
+               olddefconfig
 
           REL="$(make -s O=out ARCH=arm64 kernelrelease)"
           echo "kernelrelease: $REL"
@@ -206,13 +192,18 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel"
           JOBS="$(nproc)"
 
-          ARGS=( ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" )
-
-          if [ "${{ inputs.compiler }}" = "clang" ]; then
-            ARGS+=( CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy
-                    OBJDUMP=llvm-objdump STRIP=llvm-strip
-                    CLANG_TRIPLE=aarch64-linux-gnu- )
-          fi
+          ARGS=(
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            AR=llvm-ar
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE="$CROSS_COMPILE"
+          )
 
           NEED_FULL=1
           if [ -n "${{ inputs.symvers_url }}" ]; then
@@ -270,7 +261,7 @@ jobs:
           [ -n "$DC" ] && [ "$DC" = "$SC" ] || { echo "::error::module_layout CRC mismatch, insmod would be rejected"; exit 1; }
 
           echo "--- forbidden symbol references ---"
-          if "${CROSS_COMPILE}nm" -u "$KO" | awk '{ print $NF }' | grep -qx kallsyms_lookup_name; then
+          if llvm-nm -u "$KO" | awk '{ print $NF }' | grep -qx kallsyms_lookup_name; then
             echo "::error::module references kallsyms_lookup_name"; exit 1
           fi
           echo "kallsyms_lookup_name: not referenced"
@@ -278,10 +269,6 @@ jobs:
           echo "=== sections ==="
           readelf -SW "$KO" | sed -n 's/^ *\[ *[0-9]*\] *\([^ ]*\).*/\1/p' | grep '^\.' | tr '\n' ' '; echo
 
-      # ------------------------------------------------------------------
-      # The client checker is a static bionic binary so it runs from
-      # /data/local/tmp on the phone. A failure here is a warning, not a
-      # reason to lose the module build.
       # ------------------------------------------------------------------
       - name: Build checker (NDK)
         continue-on-error: true

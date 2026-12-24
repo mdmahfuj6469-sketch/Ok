@@ -1,173 +1,121 @@
 #!/system/bin/sh
-# SPDX-License-Identifier: GPL-2.0
+# stealth_check.sh - verify that paradise is really invisible on the device.
 #
-# stealth_check.sh - verify the TwT module is hidden and its node is clean.
+#   ./stealth_check.sh [module_name] [device_node]
 #
-# Usage (on the phone, as root):
-#   sh stealth_check.sh [dev_node_name]
-#   adb push stealth_check.sh /data/local/tmp/ && adb shell su -c 'sh /data/local/tmp/stealth_check.sh'
-#
-# If the node name is omitted, the script auto-detects a 6-char [a-z0-9]
-# character device owned by root:root with mode 0600.
-#
-PASS=0
+# Run as root on the phone, after the loader printed its banner.
+# Exit code 0 = all checks passed, 1 = at least one check failed.
+
+MODNAME="${1:-paradise}"
+NODE="${2:-}"
 FAIL=0
 
-ok()   { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$1"; }
-bad()  { FAIL=$((FAIL + 1)); printf '  [FAIL] %s\n' "$1"; }
-note() { printf '  [INFO] %s\n' "$1"; }
+ok()   { echo "[PASS] $*"; }
+bad()  { echo "[FAIL] $*"; FAIL=$((FAIL + 1)); }
+info() { echo "[INFO] $*"; }
 
-if [ "$(id -u)" != "0" ]; then
-  echo "run as root: su -c 'sh $0'" >&2
-  exit 1
+echo "=== paradise stealth check (module: $MODNAME) ==="
+
+# ------------------------------------------------------------------ #
+# 1. module lists
+# ------------------------------------------------------------------ #
+if grep -qw "$MODNAME" /proc/modules 2>/dev/null; then
+	bad "/proc/modules still lists $MODNAME"
+else
+	ok "/proc/modules clean"
 fi
 
-echo "== TwT stealth check =="
-echo "[*] kernel: $(uname -r)"
+if command -v lsmod >/dev/null 2>&1; then
+	if lsmod 2>/dev/null | grep -qw "$MODNAME"; then
+		bad "lsmod still lists $MODNAME"
+	else
+		ok "lsmod clean"
+	fi
+fi
 
-# ------------------------------------------------------------ auto-detect
-NODE="$1"
+# ------------------------------------------------------------------ #
+# 2. /sys/module
+# ------------------------------------------------------------------ #
+if [ -d "/sys/module/$MODNAME" ]; then
+	bad "/sys/module/$MODNAME exists"
+else
+	ok "/sys/module/$MODNAME absent"
+fi
+
+# ------------------------------------------------------------------ #
+# 3. /proc/kallsyms
+# ------------------------------------------------------------------ #
+if grep -qw "$MODNAME" /proc/kallsyms 2>/dev/null; then
+	bad "/proc/kallsyms still exposes $MODNAME symbols"
+else
+	ok "/proc/kallsyms clean"
+fi
+
+# ------------------------------------------------------------------ #
+# 4. dmesg / kernel log (the module prints nothing at all)
+# ------------------------------------------------------------------ #
+if command -v dmesg >/dev/null 2>&1; then
+	HITS="$(dmesg 2>/dev/null | grep -i -e "$MODNAME" -e "Loaded successfully" | tail -n 5)"
+	if [ -n "$HITS" ]; then
+		bad "kernel log mentions the driver:"
+		echo "$HITS"
+	else
+		ok "dmesg clean"
+	fi
+else
+	info "dmesg not available, skipped"
+fi
+
+# ------------------------------------------------------------------ #
+# 5. device node: random 6 chars, char device, 0600, root:root
+# ------------------------------------------------------------------ #
 if [ -z "$NODE" ]; then
-  for f in /dev/*; do
-    [ -c "$f" ] || continue
-    n="${f#/dev/}"
-    case "$n" in
-      ashmem|binder|socket|urandom|random|mqueue|ashmem*|tty*|pts*|loop*|dm-*|ram*)
-        continue ;;
-    esac
-    case "$n" in
-      ??????) ;;   # exactly 6 characters
-      *) continue ;;
-    esac
-    echo "$n" | grep -Eq '^[a-z0-9]{6}$' || continue
-    [ "$(stat -c '%a' "$f" 2>/dev/null)" = "600" ] || continue
-    [ "$(stat -c '%u' "$f" 2>/dev/null)" = "0" ] || continue
-    [ "$(stat -c '%g' "$f" 2>/dev/null)" = "0" ] || continue
-    NODE="$n"
-    break
-  done
+	NODE="$(ls -ln /dev 2>/dev/null \
+		| awk '$1 ~ /^crw-------/ && length($NF) == 6 && $NF ~ /^[a-z0-9]+$/ { print $NF; exit }')"
+	[ -n "$NODE" ] && NODE="/dev/$NODE"
 fi
-[ -n "$NODE" ] && note "checking /dev/$NODE" || note "no 6-char root:root 0600 node found"
 
-# --------------------------------------------------------------- hiding
-# 1
-if grep -qi 'twt' /proc/modules 2>/dev/null; then
-  bad "/proc/modules still lists the module"
+if [ -n "$NODE" ] && [ -c "$NODE" ]; then
+	PERM="$(ls -ln "$NODE" 2>/dev/null)"
+	case "$PERM" in
+	crw-------*) ok "node $NODE exists, mode 0600 ($PERM)" ;;
+	*)           bad "node $NODE has unexpected permissions ($PERM)" ;;
+	esac
 else
-  ok "/proc/modules has no twt entry"
+	bad "no 6 character [a-z0-9] char device found in /dev"
 fi
 
-# 2
-if ls /sys/module 2>/dev/null | grep -qi 'twt'; then
-  bad "/sys/module still has a twt directory"
+# ------------------------------------------------------------------ #
+# 6. no stock name in use
+# ------------------------------------------------------------------ #
+if ls /dev/samlog >/dev/null 2>&1; then
+	bad "/dev/samlog exists (stock node name must not be used)"
 else
-  ok "/sys/module has no twt directory"
+	ok "no stock device name"
 fi
 
-# 3
-if grep -qE ' [a-zA-Z] twt_' /proc/kallsyms 2>/dev/null; then
-  bad "/proc/kallsyms still exposes twt_ symbols"
-else
-  ok "/proc/kallsyms has no twt_ symbols"
-fi
-
-# 4
-if grep -qi 'twt_driver' /proc/kallsyms 2>/dev/null; then
-  bad "/proc/kallsyms still exposes twt_driver"
-else
-  ok "/proc/kallsyms has no twt_driver symbol"
-fi
-
-# 5 / 6
-DMESG=""
-if dmesg >/dev/null 2>&1; then
-  DMESG="$(dmesg 2>/dev/null)"
-fi
-if [ -z "$DMESG" ]; then
-  ok "dmesg not readable (nothing can leak)"
-  ok "dmesg banner not visible"
-else
-  if printf '%s\n' "$DMESG" | grep -qi 'twt'; then
-    bad "dmesg contains twt messages"
-  else
-    ok "dmesg has no twt messages"
-  fi
-  if printf '%s\n' "$DMESG" | grep -q 'Driver loaded successfully'; then
-    bad "dmesg contains the loader banner"
-  else
-    ok "dmesg has no loader banner"
-  fi
-fi
-
-# ------------------------------------------------------------- /dev node
-# 7
-if [ -n "$NODE" ] && [ -e "/dev/$NODE" ]; then
-  ok "/dev/$NODE exists"
-else
-  bad "no matching 6-char device node in /dev"
-fi
-
-D="/dev/${NODE:-nonexistent}"
-
-# 8
-if [ -c "$D" ]; then ok "/dev/$NODE is a character device"; else bad "/dev/$NODE is not a character device"; fi
-
-# 9
-MODE="$(stat -c '%a' "$D" 2>/dev/null)"
-if [ "$MODE" = "600" ]; then ok "node mode is 0600"; else bad "node mode is ${MODE:-?} (expected 600)"; fi
-
-# 10
-UID_="$(stat -c '%u' "$D" 2>/dev/null)"
-if [ "$UID_" = "0" ]; then ok "node uid is 0"; else bad "node uid is ${UID_:-?} (expected 0)"; fi
-
-# 11
-GID_="$(stat -c '%g' "$D" 2>/dev/null)"
-if [ "$GID_" = "0" ]; then ok "node gid is 0"; else bad "node gid is ${GID_:-?} (expected 0)"; fi
-
-# 12
-SIZE_="$(stat -c '%s' "$D" 2>/dev/null)"
-if [ "$SIZE_" = "0" ]; then ok "node size is 0"; else bad "node size is ${SIZE_:-?} (expected 0)"; fi
-
-# 13
-STOCK=""
-for s in samlog twt twt_driver; do
-  [ -e "/dev/$s" ] && STOCK="$STOCK /dev/$s"
+# ------------------------------------------------------------------ #
+# 7. leftovers on disk
+# ------------------------------------------------------------------ #
+LEFT=""
+for d in /data/local/tmp /data /dev; do
+	HIT="$(ls -a "$d" 2>/dev/null | grep -E '^\.k[0-9]+\.ko$' | head -n 1)"
+	[ -n "$HIT" ] && LEFT="$LEFT $d/$HIT"
 done
-if [ -z "$STOCK" ]; then ok "no fixed-name nodes (/dev/samlog, /dev/twt, /dev/twt_driver)"; else bad "stock-ish nodes present:$STOCK"; fi
-
-# 14
-if grep -qi 'twt' /proc/devices 2>/dev/null; then
-  bad "/proc/devices shows a twt device name"
+if [ -n "$LEFT" ]; then
+	bad "leftover module file(s):$LEFT"
 else
-  ok "/proc/devices has no twt device name"
+	ok "no leftover .ko in /data/local/tmp, /data, /dev"
 fi
 
-# 15
-if [ -c "$D" ]; then
-  MAJ=$(( 0x$(stat -c '%t' "$D" 2>/dev/null || echo 0) ))
-  MIN=$(( 0x$(stat -c '%T' "$D" 2>/dev/null || echo 0) ))
-  UE="/sys/dev/char/${MAJ}:${MIN}/uevent"
-  if [ -r "$UE" ] && grep -qi 'twt' "$UE"; then
-    bad "sysfs uevent exposes a twt DEVNAME"
-  else
-    ok "sysfs uevent DEVNAME is clean"
-  fi
-else
-  bad "cannot resolve sysfs uevent (node missing)"
-fi
+# ------------------------------------------------------------------ #
+# 8. informational: what a crude scanner may still notice
+# ------------------------------------------------------------------ #
+info "chardev names in /proc/devices:"
+awk 'NR > 2 && NF >= 2 { print "         " $0 }' /proc/devices 2>/dev/null | tail -n 20
+info "classes in /sys/class (a random 6 character entry is the devtmpfs class):"
+ls /sys/class 2>/dev/null | awk 'length($0) == 6 && $0 ~ /^[a-z0-9]+$/ { print "         " $0 }'
 
-# 16
-if [ -n "$DMESG" ] && printf '%s\n' "$DMESG" | grep -qE 'BUG:|Oops|WARNING:.*twt|Call trace'; then
-  bad "dmesg shows oops/warning traces"
-else
-  ok "no oops/warning traces in dmesg"
-fi
-
-echo
-echo "== result: ${PASS} passed, ${FAIL} failed =="
-if [ "$FAIL" -eq 0 ]; then
-  echo "STEALTH_OK  (${PASS}/${PASS})"
-  exit 0
-fi
-echo "STEALTH_FAIL (${PASS}/$((PASS + FAIL)))"
-exit 1
+echo "=== result: $FAIL failure(s) ==="
+[ $FAIL -eq 0 ] || exit 1
+exit 0

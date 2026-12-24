@@ -1,21 +1,32 @@
 # SPDX-License-Identifier: GPL-2.0
-# External module Makefile for the TwT driver (kernel 4.14.186-esp)
+#
+# paradise external module Makefile
+#
+#   make KERNEL_SRC=/path/to/kernel O=/path/to/out ARCH=arm64 \
+#        CROSS_COMPILE=aarch64-linux-gnu-
+#
+ifneq ($(KERNELRELEASE),)
 
-obj-m += twt_driver.o
+obj-m		+= paradise.o
+paradise-y	:= paradise_main.o paradise_mem.o paradise_touch.o \
+		   paradise_ipi.o paradise_bp.o
 
-twt_driver-objs := \
-	twt_main.o \
-	twt_hook.o \
-	twt_mem.o \
-	twt_touch.o \
-	twt_gyro.o \
-	twt_filehide.o \
-	twt_udpcap.o \
-	twt_bp.o \
-	twt_sf.o
+# clang <= 12 emits outline atomics for the armv8-a baseline that the 4.14
+# runtime does not provide; keep them off.
+ccflags-y	+= $(call cc-option,-mno-outline-atomics,)
+ccflags-y	+= -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function
 
-# Older out-of-tree trees may not know -mno-outline-atomics
-ccflags-y += $(call cc-option,-mno-outline-atomics,)
-ccflags-y += -Wno-error
-ccflags-y += -Wno-unused-function -Wno-unused-variable
+else
 
+KERNEL_SRC	?= /lib/modules/$(shell uname -r)/build
+PWD		:= $(shell pwd)
+
+all:
+	$(MAKE) -C $(KERNEL_SRC) M=$(PWD) modules
+
+clean:
+	$(MAKE) -C $(KERNEL_SRC) M=$(PWD) clean
+
+.PHONY: all clean
+
+endif

@@ -37,14 +37,6 @@ on:
         description: 'clang or gcc'
         required: true
         default: 'clang'
-      toolchain:
-        description: 'neutron | zyc | apt  (ignored when toolchain_url is set)'
-        required: true
-        default: 'neutron'
-      toolchain_url:
-        description: 'Explicit toolchain archive URL (optional)'
-        required: false
-        default: ''
       symvers_url:
         description: 'Module.symvers URL for the fast path (optional)'
         required: false
@@ -85,10 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev make git python3 \
-            xz-utils zstd zip unzip gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            kmod file
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev libssl-dev \
+            libncurses-dev lld make python3 rsync unzip zip \
+            device-tree-compiler gcc g++ liblz4-tool \
+            xz-utils zstd kmod file
 
       # ------------------------------------------------------------------
       # Repositories with the SHA-256 object format break actions/checkout@v4,
@@ -111,51 +104,51 @@ jobs:
             "${{ inputs.kernel_repo }}" "$GITHUB_WORKSPACE/kernel"
 
       # ------------------------------------------------------------------
-      - name: Toolchain
+      # Exact toolchains from build.sh:
+      # AOSP Clang r383902 + LineageOS Android GCC 4.9
+      # ------------------------------------------------------------------
+      - name: Toolchain (AOSP Clang r383902 + Android GCC 4.9)
         run: |
           set -euo pipefail
-          TC="$GITHUB_WORKSPACE/tc"
-          mkdir -p "$TC"
-          URL="${{ inputs.toolchain_url }}"
+          CLANG_REPO="https://github.com/msft-mirror-aosp/platform.prebuilts.clang.host.linux-x86.git"
+          CLANG_REF="4114ce222c83ba93e9c12c91c6ced2541b28f88c"
+          CLANG_SRC="$GITHUB_WORKSPACE/toolchain-src/clang"
 
-          if [ -z "$URL" ]; then
-            case "${{ inputs.toolchain }}" in
-              neutron) URL="$(python3 scripts/pick_asset.py Neutron-Toolchains/clang-build-catalogue)" ;;
-              zyc)     URL="$(python3 scripts/pick_asset.py ZyCromerZ/Clang)" ;;
-              *)       URL="" ;;
-            esac
-          fi
+          GCC_REPO="https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git"
+          GCC_SRC="$GITHUB_WORKSPACE/toolchain-src/gcc"
 
-          if [ -n "$URL" ]; then
-            echo "toolchain archive: $URL"
-            curl -fL --retry 3 "$URL" -o /tmp/toolchain.pkg
-            case "$URL" in
-              *.zip) unzip -q -o /tmp/toolchain.pkg -d "$TC" ;;
-              *.zst) zstd -dc /tmp/toolchain.pkg | tar -xf - -C "$TC" ;;
-              *)     tar -xf /tmp/toolchain.pkg -C "$TC" ;;
-            esac
-          fi
+          # Checkout AOSP Clang r383902 (shallow, sparse fetch of pinned commit)
+          mkdir -p "$CLANG_SRC"
+          git -C "$CLANG_SRC" init -q
+          git -C "$CLANG_SRC" remote add origin "$CLANG_REPO"
+          git -C "$CLANG_SRC" sparse-checkout init --cone
+          git -C "$CLANG_SRC" sparse-checkout set clang-r383902
+          git -C "$CLANG_SRC" fetch --depth=1 --filter=blob:none origin "$CLANG_REF"
+          git -C "$CLANG_SRC" -c advice.detachedHead=false checkout --detach FETCH_HEAD
 
-          CBIN="$(dirname "$(find "$TC" -maxdepth 5 -type f -name clang 2>/dev/null | head -n 1)" 2>/dev/null || true)"
-          if [ -n "$CBIN" ] && [ -x "$CBIN/clang" ]; then
-            echo "toolchain clang: $CBIN"
-            # Neutron ships antman to patch the host glibc. It is interactive:
-            # answers are piped in, never use --noconfirm.
-            ANTMAN="$(find "$TC" -maxdepth 4 -type f -name antman 2>/dev/null | head -n 1 || true)"
-            if [ -n "$ANTMAN" ]; then
-              ( cd "$(dirname "$ANTMAN")" && printf 'y\ny\ny\ny\n' | ./antman --patch=glibc ) || \
-                echo "::warning::antman --patch=glibc did not finish, continuing"
-            fi
-            echo "$CBIN" >> "$GITHUB_PATH"
-            export PATH="$CBIN:$PATH"
-          else
-            echo "::warning::no prebuilt toolchain resolved, using the distro clang/llvm"
-            sudo apt-get install -y --no-install-recommends clang lld llvm
-          fi
+          # Checkout Android GCC 4.9
+          git clone --depth 1 --branch lineage-19.1 "$GCC_REPO" "$GCC_SRC"
 
-          command -v ld.lld >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends lld
-          clang --version | head -n 1
-          ld.lld --version | head -n 1
+          CLANG_DIR="$CLANG_SRC/clang-r383902"
+          CLANG_BIN="$CLANG_DIR/bin"
+          GCC_BIN="$GCC_SRC/bin"
+
+          chmod +x "$CLANG_BIN/clang"
+          test -x "$CLANG_BIN/clang"
+          test -x "$CLANG_BIN/ld.lld"
+          test -x "$GCC_BIN/aarch64-linux-androidkernel-gcc"
+
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          echo "$GCC_BIN" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$CLANG_DIR/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "CROSS_COMPILE=$GCC_BIN/aarch64-linux-androidkernel-" >> "$GITHUB_ENV"
+
+          echo "=== CLANG ==="
+          "$CLANG_BIN/clang" --version | head -n 1
+          echo "=== LLD ==="
+          "$CLANG_BIN/ld.lld" --version | head -n 1
+          echo "=== GCC ==="
+          "$GCC_BIN/aarch64-linux-androidkernel-gcc" --version | head -n 1
 
       # ------------------------------------------------------------------
       - name: Restore Module.symvers cache
@@ -209,7 +202,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel"
           JOBS="$(nproc)"
 
-          ARGS=( ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- )
+          ARGS=( ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" )
 
           if [ "${{ inputs.compiler }}" = "clang" ]; then
             ARGS+=( CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy
@@ -249,7 +242,7 @@ jobs:
 
           command -v llvm-strip >/dev/null 2>&1 \
             && llvm-strip --strip-debug "$KO" \
-            || aarch64-linux-gnu-strip --strip-debug "$KO"
+            || "${CROSS_COMPILE}strip" --strip-debug "$KO"
 
           cd "$GITHUB_WORKSPACE/kernel"
           REL="$(make -s O=out ARCH=arm64 kernelrelease)"
@@ -273,7 +266,7 @@ jobs:
           [ -n "$DC" ] && [ "$DC" = "$SC" ] || { echo "::error::module_layout CRC mismatch, insmod would be rejected"; exit 1; }
 
           echo "--- forbidden symbol references ---"
-          if aarch64-linux-gnu-nm -u "$KO" | awk '{ print $NF }' | grep -qx kallsyms_lookup_name; then
+          if "${CROSS_COMPILE}nm" -u "$KO" | awk '{ print $NF }' | grep -qx kallsyms_lookup_name; then
             echo "::error::module references kallsyms_lookup_name"; exit 1
           fi
           echo "kallsyms_lookup_name: not referenced"

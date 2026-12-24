@@ -3,6 +3,7 @@ name: build-driver
 # Builds paradise.ko for the non-GKI 4.14.186-esp arm64 kernel (mt6833),
 # the self-extracting loader, the stealth verifier and the client checker.
 # Toolchain and build logic matched exactly with build_2.sh (AOSP Clang r383902 + GCC 4.9).
+# Uses camellian_esp_defconfig directly from the kernel source tree.
 
 on:
   workflow_dispatch:
@@ -15,10 +16,10 @@ on:
         description: 'Kernel branch or tag'
         required: true
         default: 'esp'
-      kernel_config:
-        description: '.config path inside this repository'
+      defconfig:
+        description: 'Defconfig name inside arch/arm64/configs/'
         required: true
-        default: 'config/paradise_4.14.186-esp.config'
+        default: 'camellian_esp_defconfig'
       localversion:
         description: 'LOCALVERSION (vermagic suffix)'
         required: true
@@ -144,7 +145,7 @@ jobs:
           path: |
             kernel/out/Module.symvers
             kernel/out/.config
-          key: symvers-${{ inputs.kernel_branch }}-${{ hashFiles('config/*.config') }}-${{ inputs.localversion }}
+          key: symvers-${{ inputs.kernel_branch }}-${{ inputs.defconfig }}-${{ inputs.localversion }}
           restore-keys: |
             symvers-${{ inputs.kernel_branch }}-
 
@@ -153,7 +154,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: kernel/out
-          key: kbuild-${{ inputs.kernel_branch }}-${{ hashFiles('config/*.config') }}-${{ inputs.localversion }}
+          key: kbuild-${{ inputs.kernel_branch }}-${{ inputs.defconfig }}-${{ inputs.localversion }}
           restore-keys: |
             kbuild-${{ inputs.kernel_branch }}-
 
@@ -163,10 +164,14 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/kernel"
           mkdir -p out
-          cp "$GITHUB_WORKSPACE/${{ inputs.kernel_config }}" out/.config
 
-          # Never let the config and LOCALVERSION both append a suffix, that
-          # is how you end up with a doubled "-esp-esp" vermagic.
+          # Generate out/.config directly from arch/arm64/configs/${{ inputs.defconfig }}
+          make O=out ARCH=arm64 CC=clang LD=ld.lld NM=llvm-nm OBJCOPY=llvm-objcopy \
+               AR=llvm-ar OBJDUMP=llvm-objdump STRIP=llvm-strip \
+               CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE="$CROSS_COMPILE" \
+               "${{ inputs.defconfig }}"
+
+          # Clear CONFIG_LOCALVERSION so vermagic doesn't get doubled (-esp-esp)
           sed -i -e '/^CONFIG_LOCALVERSION=/d' -e '/^# CONFIG_LOCALVERSION is not set/d' \
                  -e '/^CONFIG_LOCALVERSION_AUTO=/d' -e '/^# CONFIG_LOCALVERSION_AUTO is not set/d' \
                  out/.config
@@ -181,7 +186,6 @@ jobs:
           echo "kernelrelease: $REL"
           if [ "$REL" != "${{ inputs.expected_release }}" ]; then
             echo "::error::kernelrelease is '$REL', expected '${{ inputs.expected_release }}'."
-            echo "::error::Fix the localversion input (or the tree) before loading anything."
             exit 1
           fi
 
